@@ -302,7 +302,7 @@ export async function refineTextWithAI(text, api, options = {}) {
       body: JSON.stringify({
         model: api.model,
         temperature: 0.1,
-        max_tokens: 4000,
+        max_tokens: 1024,
         messages: [{ role: 'user', content: prompt }]
       })
     });

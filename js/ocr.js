@@ -85,7 +85,7 @@ export async function recognizeWithAI(blob, api, context = {}) {
         method: 'POST',
         headers,
         signal: controller.signal,
-        body: JSON.stringify({ model: api.model, temperature: 0.1, max_tokens: 1600, messages })
+        body: JSON.stringify({ model: api.model, temperature: 0.1, max_tokens: 1024, messages })
       });
       if (!response.ok) {
         const body = await response.text().catch(() => '');
