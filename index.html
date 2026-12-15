@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>错题本 Pro · 公考事业单位 D 类</title>
+  <meta name="description" content="事业单位 D 类公考错题本 Pro：职测 + 综应，支持文件夹批量导入与图片自动识别，本地存储，离线可看。" />
+  <meta name="theme-color" content="#153c38" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="错题本Pro" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./css/app.css" />
+</head>
+<body>
+  <div id="app">
+    <div class="boot">
+      <div class="boot-card">
+        <div class="boot-mark">错</div>
+        <p>正在打开本机错题本…</p>
+      </div>
+    </div>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript>需要启用 JavaScript 才能使用错题本。</noscript>
+  <script>
+    /* 启动兜底：脚本没加载起来时给出原因，而不是一直卡在“正在打开本机错题本…” */
+    (function () {
+      var ok = false;
+      window.__APP_BOOT_OK__ = function () { ok = true; };
+      function paint(reason) {
+        var card = document.querySelector('#app .boot-card');
+        if (!card || ok) return;
+        if (card.dataset.failed === '1') return;
+        card.dataset.failed = '1';
+        var isFile = location.protocol === 'file:';
+        card.innerHTML = '<div class="boot-mark">!</div>' +
+          '<h2 style="font-size:16px;margin:0 0 8px">没能启动</h2>' +
+          '<p style="font-size:13px;line-height:1.65;text-align:left;max-width:420px">' +
+          (isFile
+            ? '你像是直接双击打开了 index.html。浏览器不允许这样加载脚本，请改用网址访问：把文件部署到 GitHub Pages，或在电脑上进入文件夹运行 <b>python3 serve.py</b>，再打开 <b>http://localhost:8000</b>。'
+            : '页面脚本没有加载成功。请确认仓库里 js/app.js、js/ocr.js、js/analysis.js、js/db.js 四个文件都传上去了，然后按 Ctrl/Cmd+Shift+R 强制刷新。') +
+          '</p>' +
+          (reason ? '<p style="font-size:12px;margin-top:8px;color:#7a827f;text-align:left">' + reason + '</p>' : '') +
+          '<button onclick="location.reload()" style="margin-top:14px;padding:8px 18px;border:0;border-radius:10px;background:#1d5a52;color:#fff;font-size:14px">重新加载</button>';
+      }
+      window.addEventListener('error', function (e) {
+        if (e && e.target && e.target.tagName === 'SCRIPT') paint('脚本加载失败：' + (e.target.src || '').split('/').pop());
+      }, true);
+      setTimeout(function () { paint(''); }, 6000);
+    })();
+  </script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
