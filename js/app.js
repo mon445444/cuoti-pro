@@ -2248,6 +2248,16 @@ function bindMap(id) {
 
 const IDIOM_DETAIL_LIMIT = 200;
 
+function idiomTagsFromFields(fields) {
+  const values = [];
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (/^(词语|成语|释义|解释|含义|意思|拼音|特征辨析|辨析)$/.test(key)) continue;
+    const text = String(value || '').replace(/[【】]/g, '').replace(/[（(]\s*\d+\s*个\s*[）)]/g, '').trim();
+    if (text && text !== '/' && text !== '—' && text !== '-') values.push(text.slice(0, 18));
+  }
+  return [...new Set(values)].slice(0, 4);
+}
+
 function idiomsOfLib(libId) {
   return state.idioms.filter((item) => item.libId === libId);
 }
@@ -2289,9 +2299,9 @@ function pageIdiom() {
             ${icon('search')}
             <input class="input" id="idiom-search" type="search" placeholder="搜全库：成语 / 拼音 / 释义" value="${esc(state.idiom.q || '')}" />
           </div>
-          <input type="file" id="idiom-file" accept=".pdf,.txt,.csv,.tsv" multiple hidden />
+          <input type="file" id="idiom-file" accept=".pdf,.txt,.csv,.tsv,.xlsx,.xls" multiple hidden />
         </div>
-        <p class="hint">每个文件建一个成语库，可命名、分类；导入后按「成语 + 释义」自动切条。扫描版（图片型）PDF 抽不出文字，需要文字版。</p>
+        <p class="hint">支持 Excel（.xlsx/.xls）、CSV 表格和文字版 PDF。表格按表头取列（要有「词语」「释义」，其余列自动作为标签）；普通文档按「成语 + 释义」切条。扫描版（图片型）PDF 抽不出文字。</p>
         <div class="card idiom-search-panel" id="idiom-search-panel" hidden></div>
         <div class="idiom-lib-grid" id="idiom-lib-grid">
           ${libs.length ? libs.map(libCard).join('') : emptyState('book', '还没有成语库', '导入一份成语 PDF，系统会自动整理成可搜索的条目。')}
@@ -2402,15 +2412,20 @@ function renderIdiomDetail(libId) {
     host.innerHTML = emptyState('search', '没有匹配的成语', q ? '换个关键词试试，或检查这份 PDF 是不是扫描版。' : '这个库里还没有条目。');
     return;
   }
-  host.innerHTML = shown.map((item) => `<div class="card idiom-row">
-    <div class="idiom-row-head">
-      <strong>${esc(item.word)}</strong>
-      ${item.pinyin ? `<span class="idiom-pinyin">${esc(item.pinyin)}</span>` : ''}
-      <button type="button" class="btn btn-ghost btn-sm" data-idiom-add="${esc(item.id)}">记入记录</button>
-    </div>
-    <p class="idiom-meaning">${esc(truncate(item.meaning || '（无释义）', 220))}</p>
-    ${item.example ? `<p class="idiom-example">例：${esc(truncate(item.example, 120))}</p>` : ''}
-  </div>`).join('');
+  host.innerHTML = shown.map((item) => {
+    const feature = (item.fields && (item.fields['特征辨析'] || item.fields['辨析'] || item.fields['强调'])) || '';
+    return `<div class="card idiom-row">
+      <div class="idiom-row-head">
+        <strong>${esc(item.word)}</strong>
+        ${item.pinyin ? `<span class="idiom-pinyin">${esc(item.pinyin)}</span>` : ''}
+        <button type="button" class="btn btn-ghost btn-sm" data-idiom-add="${esc(item.id)}">记入记录</button>
+      </div>
+      ${(item.tags || []).length ? `<div class="idiom-tags">${item.tags.map((tag) => `<span class="chip chip-line">${esc(tag)}</span>`).join('')}</div>` : ''}
+      <p class="idiom-meaning">${esc(truncate(item.meaning || '（无释义）', 220))}</p>
+      ${feature ? `<p class="idiom-example">特征：${esc(truncate(feature, 120))}</p>` : ''}
+      ${item.example ? `<p class="idiom-example">例：${esc(truncate(item.example, 120))}</p>` : ''}
+    </div>`;
+  }).join('');
 }
 
 function matchRecords(query) {
@@ -2458,7 +2473,7 @@ async function importIdiomFiles(fileList) {
     if (category === null) continue;
     toast(`正在解析 ${file.name}…`);
     try {
-      const { entries, pageCount, rawText } = await parseIdiomFile(file, (page, total) => {
+      const { entries, pageCount, rawText, headers } = await parseIdiomFile(file, (page, total) => {
         if (page % 5 === 0 || page === total) toast(`正在解析 ${file.name}：${page}/${total} 页`);
       });
       if (!entries.length) {
@@ -2472,21 +2487,28 @@ async function importIdiomFiles(fileList) {
         category: (category || '').trim() || '未分类',
         pages: pageCount,
         fileName: file.name,
+        headers: headers || [],
         rawText: String(rawText || '').slice(0, 500000),
         createdAt: nowISO()
       };
       await putOne('idiomLibs', lib);
-      const rows = entries.map((entry) => ({
-        id: uuid(),
-        libId,
-        libName: lib.name,
-        category: lib.category,
-        word: entry.word,
-        pinyin: entry.pinyin || '',
-        meaning: entry.meaning || '',
-        example: entry.example || '',
-        createdAt: nowISO()
-      }));
+      const rows = entries.map((entry) => {
+        const fields = entry.fields || {};
+        const meaning = fields['释义'] || fields['解释'] || fields['含义'] || fields['意思'] || entry.meaning || '';
+        return {
+          id: uuid(),
+          libId,
+          libName: lib.name,
+          category: lib.category,
+          word: entry.word,
+          pinyin: entry.pinyin || fields['拼音'] || '',
+          meaning,
+          fields,
+          tags: idiomTagsFromFields(fields),
+          example: entry.example || '',
+          createdAt: nowISO()
+        };
+      });
       await putMany('idioms', rows);
       state.idiomLibs.unshift(lib);
       state.idioms = [...rows, ...state.idioms];
@@ -2686,7 +2708,7 @@ function pickSuggestion(btn) {
 function addIdiomToRecord(idiomId) {
   const item = state.idioms.find((entry) => entry.id === idiomId);
   if (!item) return;
-  state.idiomPrefill = { word: item.word, meaning: item.meaning || '', libId: item.libId || '' };
+  state.idiomPrefill = { word: item.word, meaning: item.meaning || '', libId: item.libId || '', tags: item.tags || [] };
   if (location.hash === '#/idiom/records') renderRoute(true);
   else location.hash = '#/idiom/records';
 }
@@ -2817,6 +2839,7 @@ function bindIdiomRecords() {
     state.idiomPrefill = null;
     qs('#rec-word').value = prefill.word;
     qs('#rec-meaning').value = prefill.meaning || '';
+    if (prefill.tags && prefill.tags.length) qs('#rec-tags').value = prefill.tags.join('、');
     if (form) form.dataset.libId = prefill.libId || '';
     const hint = qs('#rec-match-hint');
     if (hint) hint.textContent = `已带入「${prefill.word}」的释义，可以改。`;

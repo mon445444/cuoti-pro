@@ -24,6 +24,32 @@ export function loadPdfjs() {
 }
 
 /** 从 PDF 里逐页抽文字，保留换行 */
+export async function extractPdfLayout(file, onProgress) {
+  const pdfjs = await loadPdfjs();
+  const buffer = await file.arrayBuffer();
+  const doc = await pdfjs.getDocument({ data: buffer }).promise;
+  const pages = [];
+  for (let i = 1; i <= doc.numPages; i += 1) {
+    const page = await doc.getPage(i);
+    const content = await page.getTextContent();
+    const items = [];
+    for (const item of content.items) {
+      const str = String(item.str || '');
+      if (!str.trim()) continue;
+      const t = item.transform || [1, 0, 0, 1, 0, 0];
+      items.push({
+        str,
+        x: t[4],
+        y: t[5],
+        w: Number(item.width) || 0
+      });
+    }
+    pages.push({ page: i, items });
+    if (typeof onProgress === 'function') onProgress(i, doc.numPages);
+  }
+  return pages;
+}
+
 export async function extractPdfText(file, onProgress) {
   const pdfjs = await loadPdfjs();
   const buffer = await file.arrayBuffer();
@@ -238,22 +264,316 @@ export function parseIdiomsFromTable(rawText) {
   return rows;
 }
 
-/** 统一入口：根据文件类型选解析方式 */
+/* ---------------------------- 表格识别 ---------------------------- */
+
+const WORD_HEADER_RE = /^(词语|成语|词条|成语名|词目)$/;
+const MEANING_HEADER_RE = /^(释义|解释|含义|意思|注释)$/;
+
+function normHeader(text) {
+  return String(text || '').replace(/[\s*＊]/g, '').trim();
+}
+
+/** 把同一 y 的文本块并成一行 */
+function buildRows(items, tolerance = 5) {
+  const rows = [];
+  for (const item of items) {
+    const text = String(item.str || '');
+    if (!text.trim()) continue;
+    let row = rows.find((r) => Math.abs(r.y - item.y) <= tolerance);
+    if (!row) {
+      row = { y: item.y, items: [] };
+      rows.push(row);
+    }
+    row.items.push({ x: item.x, w: item.w || text.length * 8, text });
+  }
+  rows.sort((a, b) => b.y - a.y);
+  for (const row of rows) row.items.sort((a, b) => a.x - b.x);
+  return rows;
+}
+
+/** 行内相邻文本块合成单元格（间距小于 gap 视为同一格） */
+function cellsOfRow(row, gap = 10) {
+  const cells = [];
+  for (const item of row.items) {
+    const last = cells[cells.length - 1];
+    if (last && item.x - last.xEnd < gap) {
+      last.text += item.text;
+      last.xEnd = Math.max(last.xEnd, item.x + item.w);
+    } else {
+      cells.push({ x: item.x, xEnd: item.x + item.w, text: item.text });
+    }
+  }
+  for (const cell of cells) cell.text = cell.text.replace(/\s+/g, ' ').trim();
+  return cells.filter((cell) => cell.text);
+}
+
+/** 找到表头行：同时出现「词语」和「释义」之类 */
+function findHeaderRow(rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const cells = cellsOfRow(rows[i]);
+    const words = cells.map((c) => normHeader(c.text));
+    if (words.some((w) => WORD_HEADER_RE.test(w)) && words.some((w) => MEANING_HEADER_RE.test(w))) {
+      return { index: i, cells, headers: words };
+    }
+  }
+  return null;
+}
+
+/** 按表头的左边界切列 */
+function columnOf(x, boundaries) {
+  let col = 0;
+  for (let i = 0; i < boundaries.length; i += 1) {
+    if (x >= boundaries[i] - 3) col = i + 1;
+  }
+  return col;
+}
+
+/**
+ * 按坐标把表格页还原成 [{word, fields}]。
+ * 思路：表头定列 → 词语列做行锚点 → 其它列按最近锚点归属，
+ * 并兼容纵向合并单元格（组别/内容/强调）与单元格内换行。
+ */
+export function parseTableFromPageItems(pages) {
+  let headers = null;
+  let centers = [];
+  let wordIdx = -1;
+  let meaningIdx = -1;
+  const entries = [];
+
+  const colOf = (item) => {
+    let best = 0;
+    let bestDistance = Infinity;
+    const center = item.x + (item.w || 0) / 2;
+    for (let i = 0; i < centers.length; i += 1) {
+      const distance = Math.abs(center - centers[i]);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  for (const page of pages) {
+    let items = (page.items || []).slice();
+    if (!items.length) continue;
+
+    if (!headers) {
+      const rows = buildRows(items);
+      const header = findHeaderRow(rows);
+      if (!header) return null;
+      headers = header.headers;
+      centers = header.cells.map((cell) => cell.x + (cell.w || 0) / 2);
+      wordIdx = headers.findIndex((h) => WORD_HEADER_RE.test(h));
+      meaningIdx = headers.findIndex((h) => MEANING_HEADER_RE.test(h));
+      if (wordIdx < 0) return null;
+      const headerY = rows[header.index].y;
+      items = items.filter((item) => Math.abs(item.y - headerY) > 6);
+    }
+    if (!items.length) continue;
+
+    // 1) 词语列做行锚点
+    const anchors = [];
+    for (const item of items) {
+      if (colOf(item) !== wordIdx) continue;
+      const text = String(item.str || '').trim();
+      if (!/^[\u4e00-\u9fa5]/.test(text)) continue;
+      let row = anchors.find((a) => Math.abs(a.y - item.y) <= 3);
+      if (!row) {
+        row = { y: item.y, parts: [] };
+        anchors.push(row);
+      }
+      row.parts.push(item);
+    }
+    if (!anchors.length) continue;
+    anchors.sort((a, b) => b.y - a.y);
+
+    const ys = anchors.map((a) => a.y);
+    const gaps = [];
+    for (let i = 1; i < ys.length; i += 1) if (ys[i - 1] - ys[i] > 4) gaps.push(ys[i - 1] - ys[i]);
+    gaps.sort((a, b) => a - b);
+    const pitch = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 24;
+
+    // 2) 按列收集文本块，并合并同一单元格内的换行/分片
+    const byCol = headers.map(() => []);
+    for (const item of items) {
+      const text = String(item.str || '').trim();
+      if (!text) continue;
+      byCol[colOf(item)].push({ y: item.y, x: item.x, w: item.w || 0, text });
+    }
+    for (let c = 0; c < byCol.length; c += 1) {
+      const arr = byCol[c].sort((a, b) => b.y - a.y || a.x - b.x);
+      const tol = c < wordIdx ? pitch * 1.5 : pitch * 0.6;
+      const merged = [];
+      for (const cell of arr) {
+        const last = merged[merged.length - 1];
+        if (last && Math.abs(last.y - cell.y) <= tol) {
+          last.text += cell.text;
+          last.y = (last.y + cell.y) / 2;
+        } else {
+          merged.push({ ...cell });
+        }
+      }
+      byCol[c] = merged;
+    }
+
+    // 3) 词前列取最近值（纵向合并的组别/内容靠此向下沿用）
+    const nearestPre = (c, y) => {
+      let best = null;
+      let bestDistance = Infinity;
+      for (const cell of byCol[c]) {
+        const distance = Math.abs(cell.y - y);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = cell;
+        }
+      }
+      return best ? best.text : '';
+    };
+
+    for (const anchor of anchors) {
+      const word = anchor.parts
+        .sort((a, b) => a.x - b.x)
+        .map((part) => String(part.str || '').trim())
+        .join('');
+      if (!/^[\u4e00-\u9fa5]{2,10}(?:[\/／][\u4e00-\u9fa5]{2,10})?$/.test(word)) continue;
+
+      const fields = {};
+      for (let c = 0; c < headers.length; c += 1) {
+        if (c === wordIdx) {
+          fields[headers[c]] = word;
+          continue;
+        }
+        if (c < wordIdx) {
+          const value = nearestPre(c, anchor.y);
+          if (value) fields[headers[c]] = value;
+          continue;
+        }
+        const near = byCol[c].filter((cell) => Math.abs(cell.y - anchor.y) <= pitch * 0.55);
+        if (near.length) fields[headers[c]] = near.map((cell) => cell.text).join('');
+      }
+      if (Object.keys(fields).length > 1) entries.push({ word, fields });
+    }
+  }
+
+  if (!entries.length) return null;
+  const map = new Map();
+  for (const entry of entries) {
+    if (!map.has(entry.word)) map.set(entry.word, entry);
+  }
+  return { headers, entries: [...map.values()] };
+}
+
+/** CSV / XLSX 二维数组：首行是表头 */
+export function parseTableFromRows(rows) {
+  if (!Array.isArray(rows) || rows.length < 2) return null;
+  const headerRow = rows[0].map((cell) => normHeader(cell));
+  const wordIndex = headerRow.findIndex((h) => WORD_HEADER_RE.test(h));
+  const meaningIndex = headerRow.findIndex((h) => MEANING_HEADER_RE.test(h));
+  if (wordIndex < 0) return null;
+  const headers = headerRow.map((h, i) => h || `列${i + 1}`);
+  const carry = {};
+  const entries = [];
+  for (let r = 1; r < rows.length; r += 1) {
+    const row = rows[r] || [];
+    if (!row.some((cell) => String(cell || '').trim())) continue;
+    const fields = {};
+    headers.forEach((h, i) => {
+      let value = String(row[i] == null ? '' : row[i]).replace(/\s+/g, ' ').trim();
+      if (i < wordIndex) {
+        if (!value && carry[h]) value = carry[h];
+        else if (value) carry[h] = value;
+      }
+      if (value) fields[h] = value;
+    });
+    const word = (fields[headers[wordIndex]] || '').trim();
+    if (/^[\u4e00-\u9fa5]{2,8}(?:[\/／][\u4e00-\u9fa5]{2,8})?$/.test(word)) {
+      entries.push({ word, fields });
+    } else if (!word && entries.length && meaningIndex >= 0) {
+      const last = entries[entries.length - 1];
+      const extra = fields[headers[meaningIndex]];
+      if (extra) last.fields[headers[meaningIndex]] = (last.fields[headers[meaningIndex]] || '') + extra;
+    }
+  }
+  return entries.length ? { headers, entries } : null;
+}
+
+const XLSX_CDN = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+
+function loadXLSX() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('表格解析引擎加载超时，请联网后重试'));
+      }
+    }, 45000);
+    script.src = XLSX_CDN;
+    script.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (window.XLSX) resolve(window.XLSX);
+      else reject(new Error('表格解析引擎加载失败'));
+    };
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('表格解析引擎下载失败，请联网后重试'));
+    };
+    document.head.appendChild(script);
+  });
+}
+
+function parseCsvRows(text) {
+  const lines = String(text || '').replace(/\r/g, '').split('\n').filter((line) => line.trim());
+  return lines.map((line) => {
+    const sep = line.includes('\t') ? '\t' : ',';
+    return line.split(sep).map((cell) => cell.trim().replace(/^"|"$/g, ''));
+  });
+}
+
+/** 统一入口：表格优先，其次按行切分 */
 export async function parseIdiomFile(file, onProgress) {
   const name = String(file.name || '').toLowerCase();
+
   if (name.endsWith('.pdf') || file.type === 'application/pdf') {
-    const { text, pageCount } = await extractPdfText(file, onProgress);
-    const entries = parseIdiomsFromText(text);
-    return { entries, pageCount, rawText: text, kind: 'pdf' };
+    const pages = await extractPdfLayout(file, onProgress);
+    const table = parseTableFromPageItems(pages);
+    const text = pages
+      .map((p) => buildRows(p.items).map((r) => r.items.map((i) => i.text).join('')).join('\n'))
+      .join('\n');
+    if (table) {
+      return { table, entries: table.entries, headers: table.headers, pageCount: pages.length, rawText: text, kind: 'table' };
+    }
+    return { entries: parseIdiomsFromText(text), pageCount: pages.length, rawText: text, kind: 'pdf' };
   }
+
+  if (name.endsWith('.xlsx') || name.endsWith('.xls')) {
+    const XLSX = await loadXLSX();
+    const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const merged = [];
+    for (const sheetName of workbook.SheetNames) {
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, blankrows: false });
+      const parsed = parseTableFromRows(rows);
+      if (parsed) merged.push(parsed);
+    }
+    if (!merged.length) throw new Error('表格里没找到「词语」表头，请确认第一行是表头');
+    const headers = merged[0].headers;
+    const entries = merged.flatMap((item) => item.entries);
+    return { entries, headers, pageCount: workbook.SheetNames.length, rawText: '', kind: 'table' };
+  }
+
   const { text, pageCount } = await extractTextFile(file);
-  const isTable = name.endsWith('.csv') || name.endsWith('.tsv') || (text.includes('\t') || /,|，/.test(text.split('\n')[0] || ''));
-  return {
-    entries: isTable ? parseIdiomsFromTable(text) : parseIdiomsFromText(text),
-    pageCount,
-    rawText: text,
-    kind: isTable ? 'table' : 'text'
-  };
+  if (name.endsWith('.csv') || name.endsWith('.tsv')) {
+    const table = parseTableFromRows(parseCsvRows(text));
+    if (table) return { table, entries: table.entries, headers: table.headers, pageCount, rawText: text, kind: 'table' };
+  }
+  return { entries: parseIdiomsFromText(text), pageCount, rawText: text, kind: 'text' };
 }
 
 /* ------------------------- AI 二次规整（可选） ------------------------- */
@@ -341,6 +661,7 @@ export function searchIdioms(list, query, limit = 60) {
     const word = String(item.word || '');
     const pinyin = String(item.pinyin || '').toLowerCase();
     const meaning = String(item.meaning || '');
+    const fieldText = item.fields ? Object.values(item.fields).join(' ') : '';
     let score = -1;
     if (word === query) score = 0;
     else if (word.startsWith(query)) score = 1;
@@ -348,6 +669,7 @@ export function searchIdioms(list, query, limit = 60) {
     else if (word.includes(query)) score = 3;
     else if (pinyin.includes(q)) score = 4;
     else if (meaning.toLowerCase().includes(q)) score = 5;
+    else if (fieldText.toLowerCase().includes(q)) score = 6;
     if (score >= 0) scored.push({ item, score });
   }
   scored.sort((a, b) => a.score - b.score || String(a.item.word).localeCompare(String(b.item.word), 'zh'));

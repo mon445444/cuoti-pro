@@ -929,3 +929,5 @@ code { padding: 1px 5px; border-radius: 5px; background: var(--paper-2); color: 
   .idiom-lib-grid { grid-template-columns: 1fr; }
   .rec-time { margin-left: 0; }
 }
+
+.idiom-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
